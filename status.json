@@ -1,14 +1,14 @@
 {
   "date": "2026-11-30",
-  "refreshed": "2026-12-01T04:48+09:00",
-  "total": 58.0,
+  "refreshed": "2026-12-01T07:42+09:00",
+  "total": 56.2,
   "status": "观察仓",
-  "triggers": "1/5",
+  "triggers": "0/5",
   "gate_first": false,
   "gate_add": false,
-  "conf": 0.27,
+  "conf": 0.3,
   "categories": {
-    "杠杆/强平": 90.9,
+    "杠杆/强平": 72.0,
     "资金结构": 62.0,
     "市场结构": 55.7,
     "价格行为": 46.3,
@@ -20,9 +20,8 @@
   "vkospi": 53.06,
   "vkospi_src": "auto",
   "flows_live": false,
-  "n_auto": 8,
+  "n_auto": 9,
   "missing": [
-    "L1",
     "L3",
     "F1",
     "F3"
