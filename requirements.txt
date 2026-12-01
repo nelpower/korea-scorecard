@@ -3,3 +3,4 @@ pandas>=2.0
 requests
 lxml
 yfinance>=0.2.40
+exchange-calendars>=4.11,<5

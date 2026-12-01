@@ -6,8 +6,14 @@
 import os, json, csv, sys, html, math, re
 from datetime import datetime, timezone, timedelta
 import config as C
+from zoneinfo import ZoneInfo
+from market_session import (check_snapshot, quarantine,
+                            session_pair, validated_closes)
 
-KST = timezone(timedelta(hours=9))
+KST = ZoneInfo("Asia/Seoul")
+EXCHANGE = "XKRX"
+QUARANTINED = {"2026-12-01"}
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 def P(*a): return os.path.join(HERE, *a)
 
@@ -125,46 +131,37 @@ def fetch_credit(timeout=30, proxy_key=None):
     return None
 
 # ---------------- 数据抓取 ----------------
-def fetch_market():
+def fetch_market(pair, asof):
     import FinanceDataReader as fdr
-    start = (datetime.now(timezone.utc) - timedelta(days=70)).strftime("%Y-%m-%d")
-    m = {}
+    start = (asof - timedelta(days=70)).strftime("%Y-%m-%d")
+    m = {"date": pair[0], "previous_session": pair[1]}
     def last_prev(sym):
-        df = fdr.DataReader(sym, start)
-        df = df.dropna(subset=["Close"])
-        return float(df["Close"].iloc[-1]), (float(df["Close"].iloc[-2]) if len(df) > 1 else None), df.index[-1].date().isoformat()
-    kp = safe(lambda: last_prev("KS11"), "KOSPI")
-    if kp: m["kospi"], m["kospi_prev"], m["date"] = kp
-    k2 = safe(lambda: last_prev("KS200"), "KOSPI200")
-    if k2: m["k200"] = k2[0]
-    ss = safe(lambda: last_prev("005930"), "Samsung")
-    if ss: m["samsung"] = ss[0]
-    hx = safe(lambda: last_prev("000660"), "Hynix")
-    if hx: m["hynix"] = hx[0]
+        df = fdr.DataReader(sym, start).dropna(subset=["Close"])
+        return validated_closes(df["Close"], pair, EXCHANGE)
+    def yf_close(tk):
+        import yfinance as yf
+        h = yf.Ticker(tk).history(period="1mo", interval="1d", prepost=False, auto_adjust=True)["Close"].dropna()
+        return validated_closes(h, pair, EXCHANGE)
+    kp = safe(lambda: last_prev("KS11"), "FDR KOSPI")
+    yk = safe(lambda: yf_close("^KS11"), "yfinance KOSPI")
+    if not (kp or yk):
+        raise ValueError("no validated KOSPI session pair")
+    if kp and yk and any(abs(a[1] / b[1] - 1) > 0.005 for a, b in zip(kp[-2:], yk[-2:])):
+        raise ValueError("KOSPI providers disagree on the validated session pair")
+    selected = kp or yk
+    m["kospi"], m["kospi_prev"] = selected[-1][1], selected[-2][1]
+    m["_price_src"] = "FDR" if kp else "yfinance"
+    for sym, ticker, key in [("KS200", "^KS200", "k200"), ("000660", "000660.KS", "hynix"),
+                             ("005930", "005930.KS", "samsung")]:
+        bars = safe(lambda: last_prev(sym), f"FDR {key}") or safe(lambda: yf_close(ticker), f"yfinance {key}")
+        if not bars:
+            raise ValueError(f"no validated session pair for {key}")
+        m[key] = bars[-1][1]
     fx = safe(lambda: fdr.DataReader("USD/KRW", start).dropna(subset=["Close"]), "USDKRW")
     if fx is not None and len(fx):
         m["usdkrw"] = float(fx["Close"].iloc[-1])
         if len(fx) > 21:
             m["usdkrw_mom"] = (float(fx["Close"].iloc[-1]) / float(fx["Close"].iloc[-22]) - 1) * 100
-    # ── yfinance 交叉源：FDR 日线收盘常滞后到当晚,yfinance 多半已有当日收盘;谁日期新用谁 ──
-    def yf_close(tk):
-        import yfinance as yf
-        h = yf.Ticker(tk).history(period="6d").dropna(subset=["Close"])
-        if not len(h): return None
-        return (float(h["Close"].iloc[-1]), float(h["Close"].iloc[-2]) if len(h) > 1 else None, h.index[-1].date().isoformat())
-    yk = safe(lambda: yf_close("^KS11"), "yf KOSPI")
-    if yk and yk[2] > m.get("date", ""):       # yfinance 比 FDR 新 → 覆盖日期+收盘
-        m["kospi"], m["kospi_prev"], m["date"] = yk
-        m["_price_src"] = "yfinance"
-        for tk, key in [("^KS200", "k200"), ("000660.KS", "hynix"), ("005930.KS", "samsung")]:
-            v = safe(lambda tk=tk: yf_close(tk), f"yf {key}")
-            if v and v[2] == yk[2]:            # 必须与 KOSPI 同日才接受(防部分 ticker 限流时新旧混拼)
-                m[key] = v[0]
-            else:                              # 留下的是 FDR T-1 旧值:标记并在页面亮警告
-                m.setdefault("_stale_syms", []).append(key)
-                print(f"[warn] yf {key}: 无当日({yk[2]})数据,沿用 FDR 旧值", file=sys.stderr)
-        v = safe(lambda: yf_close("KRW=X"), "yf USDKRW")
-        if v: m["usdkrw"] = v[0]               # FX 连续交易,小时级时差可接受,不做同日硬校验
     # 市值集中度 + 广度
     lst = safe(lambda: fdr.StockListing("KOSPI"), "Listing")
     if lst is not None and "Marcap" in lst.columns:
@@ -184,8 +181,8 @@ def fetch_market():
         try:
             cr = lst["ChagesRatio"].dropna()
             adv = int((cr > 0).sum()); dec = int((cr < 0).sum())
-            m["adv"], m["dec"] = adv, dec
-            if adv + dec > 0: m["decl_frac"] = dec / (adv + dec)
+            if adv + dec > 0:
+                m["adv"], m["dec"], m["decl_frac"] = adv, dec, dec / (adv + dec)
         except Exception as e:
             print(f"[warn] breadth: {e}", file=sys.stderr)
     # 集中度/广度抓取失败 → 沿用历史最近值(避免分数因单次失败塌陷)
@@ -197,8 +194,8 @@ def fetch_market():
         if lv is not None: m["decl_frac"], m["_breadth_stale"] = lv, True
     # 双雄区间收益(分化)
     def ret1m(sym):
-        df = fdr.DataReader(sym, start).dropna(subset=["Close"])
-        if len(df) > 21: return float(df["Close"].iloc[-1]) / float(df["Close"].iloc[-22]) - 1
+        bars = last_prev(sym)
+        if len(bars) > 21: return bars[-1][1] / bars[-22][1] - 1
         return None
     m["samsung_ret"] = safe(lambda: ret1m("005930"), "Samsung ret")
     m["hynix_ret"] = safe(lambda: ret1m("000660"), "Hynix ret")
@@ -219,6 +216,7 @@ def fetch_market():
     m["credit"] = safe(lambda: fetch_credit(proxy_key=os.environ.get("SCRAPERAPI_KEY")), "Credit(060BO)", None)
     def hynix_ohlc():
         df = fdr.DataReader("000660", start).dropna()
+        validated_closes(df["Close"], pair, EXCHANGE)
         last = df.iloc[-1]; rng = float(last["High"] - last["Low"])
         upsh = (float(last["High"] - last["Close"]) / rng) if rng else 0.0
         volr = float(last["Volume"]) / float(df["Volume"].tail(20).mean())
@@ -323,7 +321,7 @@ def compute(state, m):
     flow_ok = flows_live or manual_fresh
     t["T1"] = flow_status == "连续净卖/创纪录" and k200 != "创新高/强势" and flow_ok
     t["T2"] = domestic_status in ("边际减弱", "接不动/枯竭") and flow_ok
-    t["T3"] = cat["杠杆/强平"] >= 80
+    t["T3"] = all(sc_key not in missing for sc_key in ("L1", "L3")) and cat["杠杆/强平"] >= 80
     t["T4"] = k200 in ("跌破后反抽失败", "周线破位反抽失败")
     t["T5"] = (m.get("hynix") is not None) and (m["hynix"] >= state.get("hynix_lower", 2450000))
     trig = sum(1 for v in t.values() if v)
@@ -337,7 +335,8 @@ def compute(state, m):
     vk = state.get("vkospi")
     iv_label, iv_text, iv_factor, iv_color = C.iv_gate(vk)
     gate_first = (total >= C.GATE_TOTAL_MIN and cat["价格行为"] >= C.GATE_PRICE_CAT_MIN
-                  and trig >= 3 and t["T4"] and conf >= 0.5)
+                  and trig >= 3 and t["T4"] and conf >= 0.5
+                  and flows_live and not m.get("_breadth_stale") and "decl_frac" in m)
     gate_add = (gate_first and total >= C.GATE_ADD_TOTAL_MIN and trig >= 4
                 and cat["杠杆/强平"] >= 70 and conf >= 0.8)   # gate_add 必须是 gate_first 超集(原版缺价格行为类检查)
     short, full, bcolor = C.band(total)
@@ -363,7 +362,7 @@ def compute(state, m):
 
 # ---------------- 历史 ----------------
 HIST = P("data_history.csv")
-HCOLS = ["date","kospi","kospi_chg","k200","samsung","hynix","usdkrw","concentration","adv","dec","decl_frac","vkospi","total","status"]
+HCOLS = ["date","kospi","kospi_chg","k200","samsung","hynix","usdkrw","concentration","adv","dec","decl_frac","vkospi","total","status","previous_session","previous_close"]
 def last_hist(col, max_age_days=5):
     """读 data_history.csv 该列最近一个非空值(给集中度/广度做 sticky 兜底)。
     只接受 max_age_days 内的行——否则抓取连挂时旧值永久 sticky(审计实锤:6/5、6/8 行抄 6/4 值)。"""
@@ -372,7 +371,7 @@ def last_hist(col, max_age_days=5):
         today = datetime.now(KST).date()
         with open(HIST, encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
-        for r in reversed(rows):
+        for r in reversed(quarantine(rows, QUARANTINED)):
             v = r.get(col, "")
             if v in ("", None): continue
             try:
@@ -391,7 +390,7 @@ def append_history(m, r, state):
     existing = []
     if os.path.exists(HIST):
         with open(HIST, encoding="utf-8") as f:
-            existing = list(csv.DictReader(f))
+            existing = quarantine(list(csv.DictReader(f)), QUARANTINED)
     # 非当日的已有行不改写:节假日/周末重算时 m["date"] 是旧交易日,
     # 用降级数据(flows空/个股stale)覆盖已收盘定格的记录会污染历史
     today = datetime.now(KST).date().isoformat()
@@ -410,6 +409,7 @@ def append_history(m, r, state):
            "decl_frac": "" if m.get("_breadth_stale") else (round(m["decl_frac"],3) if "decl_frac" in m else ""),
            "vkospi": state.get("vkospi") if (state.get("_vk_src") == "auto" or r.get("manual_fresh")) else "",
            "total": r["total"], "status": r["short"]}
+    row.update(previous_session=m.get("previous_session"), previous_close=m.get("kospi_prev"))
     existing = [e for e in existing if e.get("date") != date]   # dedupe by date
     existing.append({k: ("" if row.get(k) is None else row.get(k)) for k in HCOLS})
     existing.sort(key=lambda e: e.get("date",""))
@@ -424,7 +424,7 @@ def fmt(x, n=0):
     except Exception: return "—"
 
 def render(m, r, state, hist_tail):
-    now = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
+    now = m.get("_asof", datetime.now(KST)).strftime("%Y-%m-%d %H:%M KST")
     ddate = m.get("date", "—")
     vk_src = "自动·investing" if state.get("_vk_src") == "auto" else "沿用·手填"
     vk_disp = state["vkospi"] if state.get("vkospi") is not None else "—"   # None 会被 get 默认值漏过,显示成"None"
@@ -630,13 +630,19 @@ def validate_state(state):
             state["vkospi"] = None
     return warns
 
-def main():
+def main(now=None):
+    now = now or datetime.now(timezone.utc)
+    pair = session_pair(EXCHANGE, now)
+    if pair is None:
+        print("[skip] not a completed regular session; keeping the published snapshot")
+        return
     with open(P("state.json"), encoding="utf-8") as f:
         state = json.load(f)
     warns = validate_state(state)
-    m = fetch_market()
-    if "kospi" not in m:
-        print("[fatal] 行情抓取失败，保留上次页面", file=sys.stderr); sys.exit(1)
+    m = fetch_market(pair, now)
+    if (m.get("date"), m.get("previous_session")) != pair:
+        raise ValueError("market result does not correspond to the completed session pair")
+    m["_asof"] = now.astimezone(KST)
     vk_auto = fetch_vkospi()
     if vk_auto is not None:
         state["vkospi"] = vk_auto; state["_vk_src"] = "auto"
@@ -660,11 +666,20 @@ def main():
     if n_auto_ok < 6:
         print(f"[fatal] 自动指标仅 {n_auto_ok}/11 有效(<6),数据面崩坏,保留上次页面", file=sys.stderr)
         sys.exit(1)
+    available = sorted(row["key"] for row in r["rows"] if row["esrc"] == "auto" and row["e"] is not None)
+    if m.get("flows"): available.append("same_session_flow")
+    if not m.get("_breadth_stale") and "decl_frac" in m: available.append("live_breadth")
+    if not m.get("_conc_stale") and "concentration" in m: available.append("live_concentration")
+    if os.path.exists(P("status.json")):
+        with open(P("status.json"), encoding="utf-8") as f:
+            check_snapshot(json.load(f), m, available)
     hist_tail = append_history(m, r, state) or []
     htmls = render(m, r, state, hist_tail)
     with open(P("index.html"), "w", encoding="utf-8") as f:
         f.write(htmls)
-    status = dict(date=m.get("date"), refreshed=datetime.now(KST).isoformat(timespec="minutes"),
+    status = dict(date=m.get("date"), refreshed=m["_asof"].isoformat(timespec="minutes"),
+                  session_verified=True, previous_session=m["previous_session"], previous_close=m["kospi_prev"],
+                  available_inputs=available,
                   total=r["total"], status=r["short"], triggers=f'{r["trig_n"]}/5',
                   gate_first=r["gate_first"], gate_add=r["gate_add"], conf=r["conf"], categories=r["cat"],
                   kospi=m.get("kospi"), hynix=m.get("hynix"), concentration=m.get("concentration"),
